@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { randomUUID } from 'crypto';
 import turnstile from './lib/ends/turnstile';
 import iuam from './lib/ends/iuam';
 import browse from './lib/ends/browse';
@@ -38,6 +39,49 @@ function readCache(key: string): any {
 function writeCache(key: string, value: any, ttl: number = CACHE_TTL) {
     memoryCache[key] = { expireAt: Date.now() + ttl, value };
 }
+
+// --- Async job queue ---------------------------------------------------
+// Decouples the HTTP request/response cycle from browser execution so a
+// slow solve (up to 180s, see `execute`'s timeout clamp) never holds a
+// connection open past Heroku's 30s router deadline (H12). A request is
+// validated synchronously, then handed to the existing `execute()`
+// pipeline in the background; the caller polls GET /job/:id for the result.
+interface Job {
+    id: string;
+    mode: string;
+    status: 'queued' | 'processing' | 'done';
+    createdAt: number;
+    finishedAt?: number;
+    httpStatus?: number;
+    body?: any;
+}
+
+const MAX_JOBS = num(process.env.MAX_JOBS, 500);
+const JOB_TTL = num(process.env.JOB_TTL, 10 * 60 * 1000);
+const jobs = new Map<string, Job>();
+
+function newJob(mode: string): Job | null {
+    if (jobs.size >= MAX_JOBS) return null;
+    const job: Job = { id: randomUUID(), mode, status: 'queued', createdAt: Date.now() };
+    jobs.set(job.id, job);
+    return job;
+}
+
+function finishJob(job: Job, httpStatus: number, body: any) {
+    job.status = 'done';
+    job.httpStatus = httpStatus;
+    job.body = body;
+    job.finishedAt = Date.now();
+}
+
+function sweepJobs() {
+    const now = Date.now();
+    for (const [id, job] of jobs) {
+        if (job.finishedAt && now - job.finishedAt > JOB_TTL) jobs.delete(id);
+    }
+}
+setInterval(sweepJobs, 60000);
+// -------------------------------------------------------------------------
 
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -333,7 +377,7 @@ app.get('/', (_req: Request, res: Response) => {
         status: 'running',
         version: VERSION,
         modes: ['turnstile', 'iuam', 'browse', 'recaptcha', 'awswaf', 'submit'],
-        endpoints: { solve: 'POST /cloudflare', compat: 'POST /v1', health: 'GET /health' },
+        endpoints: { solve: 'POST /cloudflare', compat: 'POST /v1', job: 'GET /job/:id', health: 'GET /health' },
     });
 });
 
@@ -396,24 +440,39 @@ app.post('/cloudflare', async (req: Request, res: Response): Promise<any> => {
         }
     }
 
-    const result = await execute(data.mode, data, proxy);
-
-    if (data.mode === "iuam" && result.code === 200) {
-        writeCache(cacheKey, result, Number(data.ttl || data.expire) || CACHE_TTL);
+    const job = newJob(data.mode);
+    if (!job) {
+        return res.status(503).json({ code: 503, message: `Busy: job store is full (${MAX_JOBS} max), try again shortly` });
     }
 
-    res.status(result.code ?? 200).json(result);
+    res.status(202).json({ code: 202, job_id: job.id, status: job.status, check: `GET /job/${job.id}` });
+
+    job.status = 'processing';
+    execute(data.mode, data, proxy)
+        .then(result => {
+            if (data.mode === "iuam" && result.code === 200) {
+                writeCache(cacheKey, result, Number(data.ttl || data.expire) || CACHE_TTL);
+            }
+            finishJob(job, result.code ?? 200, result);
+        })
+        .catch((err: any) => {
+            finishJob(job, 500, { code: 500, message: err?.message || 'Unknown error' });
+        });
 });
 
 app.post('/v1', async (req: Request, res: Response): Promise<any> => {
     const body = req.body || {};
     const startTimestamp = Date.now();
-    const reply = (code: number, status: string, message: string, solution?: any) =>
-        res.status(code).json({ status, message, solution, startTimestamp, endTimestamp: Date.now(), version: VERSION });
+    const v1Reply = (code: number, status: string, message: string, solution?: any) =>
+        ({ code, body: { status, message, solution, startTimestamp, endTimestamp: Date.now(), version: VERSION } });
+    const replyNow = (code: number, status: string, message: string) => {
+        const r = v1Reply(code, status, message);
+        return res.status(r.code).json(r.body);
+    };
 
-    if (!tokenOk(req, body)) return reply(401, 'error', 'Unauthorized');
-    if (body.cmd !== 'request.get') return reply(400, 'error', `Unsupported cmd "${body.cmd}". Only request.get is supported.`);
-    if (!body.url) return reply(400, 'error', 'Missing url');
+    if (!tokenOk(req, body)) return replyNow(401, 'error', 'Unauthorized');
+    if (body.cmd !== 'request.get') return replyNow(400, 'error', `Unsupported cmd "${body.cmd}". Only request.get is supported.`);
+    if (!body.url) return replyNow(400, 'error', 'Missing url');
 
     const proxy = parseProxy(body.proxy, req.headers);
     const data: any = {
@@ -425,25 +484,51 @@ app.post('/v1', async (req: Request, res: Response): Promise<any> => {
         proxy: proxy || undefined,
     };
 
-    const out = await execute('browse', data, proxy);
-    if (out.code && out.code !== 200) return reply(500, 'error', out.message || 'Solve failed');
-    if (/just a moment|attention required|checking your browser/i.test(out.title || '')) {
-        return reply(500, 'error', 'Challenge was not solved before the timeout');
-    }
+    const job = newJob('v1-browse');
+    if (!job) return replyNow(503, 'error', `Busy: job store is full (${MAX_JOBS} max), try again shortly`);
 
-    const navs = out.nav || [];
-    return reply(200, 'ok', 'Challenge solved or not present', {
-        url: out.final_url,
-        status: navs.length ? navs[navs.length - 1].status : 200,
-        headers: {},
-        response: out.html || '',
-        cookies: out.cookies || [],
-        userAgent: out.user_agent || '',
-    });
+    res.status(202).json({ status: 'ok', message: 'Job queued', job_id: job.id, startTimestamp, endTimestamp: Date.now(), version: VERSION });
+
+    job.status = 'processing';
+    execute('browse', data, proxy)
+        .then(out => {
+            let final: { code: number; body: any };
+            if (out.code && out.code !== 200) {
+                final = v1Reply(500, 'error', out.message || 'Solve failed');
+            } else if (/just a moment|attention required|checking your browser/i.test(out.title || '')) {
+                final = v1Reply(500, 'error', 'Challenge was not solved before the timeout');
+            } else {
+                const navs = out.nav || [];
+                final = v1Reply(200, 'ok', 'Challenge solved or not present', {
+                    url: out.final_url,
+                    status: navs.length ? navs[navs.length - 1].status : 200,
+                    headers: {},
+                    response: out.html || '',
+                    cookies: out.cookies || [],
+                    userAgent: out.user_agent || '',
+                });
+            }
+            finishJob(job, final.code, final.body);
+        })
+        .catch((err: any) => {
+            const final = v1Reply(500, 'error', err?.message || 'Unknown error');
+            finishJob(job, final.code, final.body);
+        });
+});
+
+app.get('/job/:id', (req: Request, res: Response): any => {
+    const job = jobs.get(req.params.id);
+    if (!job) {
+        return res.status(404).json({ code: 404, message: 'Job not found: unknown id, or result already expired' });
+    }
+    if (job.status !== 'done') {
+        return res.status(202).json({ code: 202, job_id: job.id, status: job.status, elapsed: ((Date.now() - job.createdAt) / 1000).toFixed(2) + 's' });
+    }
+    res.status(job.httpStatus ?? 200).json(job.body);
 });
 
 app.use((_req: Request, res: Response) => {
-    res.status(404).json({ code: 404, message: 'Not Found. Use POST /cloudflare, POST /v1 or GET /health' });
+    res.status(404).json({ code: 404, message: 'Not Found. Use POST /cloudflare, POST /v1, GET /job/:id or GET /health' });
 });
 
 function shutdown() {
@@ -488,8 +573,8 @@ async function watchdog() {
 if (process.env.NODE_ENV !== 'development') {
     const server = app.listen(port, async () => {
         console.log(`\ncf-solver ${VERSION} running on http://localhost:${port}`);
-        console.log(`Endpoints: POST /cloudflare, POST /v1, GET /health`);
-        console.log(`Limit ${BROWSER_LIMIT} concurrent, queue ${MAX_QUEUE}, pool ${POOL_SIZE}\n`);
+        console.log(`Endpoints: POST /cloudflare, POST /v1, GET /job/:id, GET /health`);
+        console.log(`Limit ${BROWSER_LIMIT} concurrent, queue ${MAX_QUEUE}, pool ${POOL_SIZE}, max jobs ${MAX_JOBS}\n`);
 
         try {
             await initBrowser();
