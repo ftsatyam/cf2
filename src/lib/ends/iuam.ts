@@ -13,6 +13,7 @@ function getApiJs(): Buffer {
 
 interface CloudflareData {
     domain: string;
+    timeout?: number;
     proxy?: {
         username?: string;
         password?: string;
@@ -26,7 +27,7 @@ async function cloudflare(data: CloudflareData, page: any): Promise<any> {
 
         const startTime = Date.now();
         let isResolved = false;
-        const timeout = (global as any).timeOut || 60000;
+        const timeout = Number(data.timeout) > 0 ? Number(data.timeout) : ((global as any).timeOut || 60000);
 
         function finish(err: Error | null, result?: any) {
             if (isResolved) return;
