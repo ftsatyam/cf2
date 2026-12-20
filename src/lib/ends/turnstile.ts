@@ -16,17 +16,18 @@ interface TurnstileData {
     siteKey: string;
     action?: string;
     cdata?: string;
+    timeout?: number;
     proxy?: {
         username?: string;
         password?: string;
     };
 }
 
-async function turnstile({ domain, proxy, siteKey, action, cdata }: TurnstileData, page: any): Promise<string> {
+async function turnstile({ domain, proxy, siteKey, action, cdata, timeout: requestTimeout }: TurnstileData, page: any): Promise<string> {
     if (!domain) throw new Error("Missing domain/url parameter");
     if (!siteKey) throw new Error("Missing siteKey/sitekey parameter");
 
-    const timeout = (global as any).timeOut || 60000;
+    const timeout = Number(requestTimeout) > 0 ? Number(requestTimeout) : ((global as any).timeOut || 60000);
 
     return new Promise(async (resolve, reject) => {
         let isResolved = false;
